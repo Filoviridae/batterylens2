@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+venv/
+.claude/
+CLAUDE.md
+
+# Reference copies from the GTK original / early prototypes -- not part of
+# BatteryLens 2 itself, kept locally for comparison during development.
+battery_lens_gtk.py
+batterylens-install.sh
+mockup_theme_v1.py
