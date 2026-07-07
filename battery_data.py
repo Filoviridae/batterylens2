@@ -9,6 +9,8 @@ import glob
 import json
 import time
 import datetime
+import threading
+import subprocess
 from collections import Counter
 
 SLEEP_GAP_THRESHOLD_S = 900  # 15 min
@@ -338,6 +340,584 @@ def get_battery_info():
         'technology': b.get('technology', ''),
         'cycle_count': b.get('cycle_count', ''),
         'drain_w':    round(drain_w, 2),
+    }
+
+
+# ── Per-process power sampling ────────────────────────────────────────────────
+# Samples /proc/<pid>/stat to get each process's CPU share, then attributes the
+# battery's current drain wattage (from get_battery_info) proportionally. The
+# sampler thread stays parked on _sampler_active until something asks for data
+# via _get_cpu_percents, so it costs nothing while the Power Usage tab is closed.
+
+_cpu_snap = {}
+_cpu_snap_lock = threading.Lock()
+_cpu_total_snap = 0
+_proc_tree = {}  # pid -> {'name': str, 'ppid': int}, refreshed on each snapshot
+
+
+def _proc_stat(pid):
+    """utime + stime (in clock ticks) for a process, or None if it's gone."""
+    try:
+        with open(f'/proc/{pid}/stat') as f:
+            parts = f.read().split()
+        return int(parts[13]) + int(parts[14])
+    except Exception:
+        return None
+
+
+def _proc_name(pid):
+    try:
+        with open(f'/proc/{pid}/comm') as f:
+            return f.read().strip()
+    except Exception:
+        return ''
+
+
+def _read_proc_status(pid):
+    """Return (name, ppid) from /proc/<pid>/status in one read."""
+    try:
+        with open(f'/proc/{pid}/status') as f:
+            name = ppid = None
+            for line in f:
+                if line.startswith('Name:'):
+                    name = line.split()[1]
+                elif line.startswith('PPid:'):
+                    ppid = int(line.split()[1])
+                if name and ppid is not None:
+                    break
+        return name, ppid
+    except Exception:
+        return None, None
+
+
+def _all_pids():
+    return [int(p) for p in os.listdir('/proc') if p.isdigit()]
+
+
+def _cpu_total():
+    try:
+        with open('/proc/stat') as f:
+            parts = f.readline().split()
+        return sum(int(x) for x in parts[1:])
+    except Exception:
+        return 0
+
+
+def _take_cpu_snapshot():
+    """Snapshot every process's CPU ticks and the process tree in one pass."""
+    global _cpu_total_snap
+    snap = {}
+    tree = {}
+    for pid in _all_pids():
+        t = _proc_stat(pid)
+        if t is not None:
+            snap[pid] = t
+        name, ppid = _read_proc_status(pid)
+        if name:
+            tree[pid] = {'name': name, 'ppid': ppid or 0}
+    total = _cpu_total()
+    with _cpu_snap_lock:
+        _cpu_snap.clear()
+        _cpu_snap.update(snap)
+        _cpu_total_snap = total
+        _proc_tree.clear()
+        _proc_tree.update(tree)
+
+
+_sampler_active = threading.Event()
+
+
+def _sampler_loop():
+    while True:
+        _sampler_active.wait()  # blocks here when inactive — zero CPU cost
+        try:
+            _take_cpu_snapshot()
+        except Exception:
+            pass
+        time.sleep(12)
+
+
+threading.Thread(target=_sampler_loop, daemon=True).start()
+
+
+def _get_cpu_percents():
+    """
+    Diffs the background snapshot against a fresh sample ~0.8s later.
+    Returns {pid: pct}, where pct is % of one core (matches htop) —
+    /proc/stat's total already sums all cores, so proc_delta/total_delta*100
+    is correct without multiplying by core count.
+    """
+    _sampler_active.set()
+    with _cpu_snap_lock:
+        have_snap = bool(_cpu_snap)
+    if not have_snap:
+        _take_cpu_snapshot()  # first call: sample synchronously so it isn't empty
+
+    with _cpu_snap_lock:
+        snap1 = dict(_cpu_snap)
+        total1 = _cpu_total_snap
+
+    time.sleep(0.8)
+
+    snap2 = {}
+    for pid in _all_pids():
+        t = _proc_stat(pid)
+        if t is not None:
+            snap2[pid] = t
+    total2 = _cpu_total()
+
+    total_delta = total2 - total1
+    if total_delta <= 0:
+        return {}
+
+    result = {}
+    for pid, ticks2 in snap2.items():
+        ticks1 = snap1.get(pid)
+        if ticks1 is not None:
+            delta = ticks2 - ticks1
+            if delta > 0:
+                result[pid] = round(100.0 * delta / total_delta, 2)
+    return result
+
+
+def _build_family(root_pids, tree):
+    """Walk the cached process tree from a set of root PIDs to find all descendants."""
+    family = set(root_pids)
+    children = {}
+    for pid, info in tree.items():
+        children.setdefault(info['ppid'], []).append(pid)
+    queue = list(root_pids)
+    while queue:
+        pid = queue.pop()
+        for child in children.get(pid, []):
+            if child not in family:
+                family.add(child)
+                queue.append(child)
+    return family
+
+
+# ── Browser tab titles (best-effort) ──────────────────────────────────────────
+# Reads whatever the browser last wrote to disk (session-restore files), not
+# live tab state, so this can lag behind what's actually open by however
+# often the browser autosaves its session.
+
+def _firefox_profile_roots():
+    """
+    Return every plausible Firefox config root directory across all common
+    install methods and distro packaging conventions:
+      - Upstream Mozilla default:        ~/.mozilla/firefox
+      - Fedora RPM (XDG-patched):         ~/.config/mozilla/firefox
+      - Generic XDG-patched distros:       ~/.config/firefox
+      - Flatpak:                          ~/.var/app/org.mozilla.firefox/.mozilla/firefox
+      - Snap:                             ~/snap/firefox/common/.mozilla/firefox
+                                           ~/.snap/firefox/common/.mozilla/firefox
+    """
+    home = os.path.expanduser('~')
+    return [
+        os.path.join(home, '.mozilla', 'firefox'),
+        os.path.join(home, '.config', 'mozilla', 'firefox'),
+        os.path.join(home, '.config', 'firefox'),
+        os.path.join(home, '.var', 'app', 'org.mozilla.firefox', '.mozilla', 'firefox'),
+        os.path.join(home, 'snap', 'firefox', 'common', '.mozilla', 'firefox'),
+        os.path.join(home, '.snap', 'firefox', 'common', '.mozilla', 'firefox'),
+    ]
+
+
+def _firefox_profile_dirs(debug=None):
+    """
+    Find actual profile directories by parsing each root's profiles.ini --
+    this is authoritative (profile folder names are randomized per-install,
+    e.g. 'xxxxxxxx.default-release', so guessing via glob is unreliable).
+
+    Modern Firefox can list several profiles in one profiles.ini and scopes
+    "which one this install actually launches" per-install via an
+    [InstallXXXXXXXX] Default= key -- that's authoritative and takes
+    priority over the legacy per-profile Default=1 flag, which can still be
+    set on a long-unused profile from years ago (exactly the case that led
+    to reading a stale/inactive profile's session data here). Other
+    profiles are kept as fallback in case the preferred one has no session
+    file. Falls back to globbing *.default* if profiles.ini is missing/
+    unparseable.
+    """
+    import configparser
+    ordered = []
+
+    for root in _firefox_profile_roots():
+        if not os.path.isdir(root):
+            continue
+        if debug is not None:
+            debug.append(f'checking root: {root}')
+
+        ini_path = os.path.join(root, 'profiles.ini')
+        root_profiles = []
+        if os.path.isfile(ini_path):
+            try:
+                cfg = configparser.ConfigParser()
+                cfg.read(ini_path)
+                path_to_dir = {}
+                install_default = None
+                for section in cfg.sections():
+                    if section.startswith('Profile'):
+                        path = cfg[section].get('Path')
+                        is_relative = cfg[section].get('IsRelative', '1') == '1'
+                        if path:
+                            full = os.path.join(root, path) if is_relative else path
+                            if os.path.isdir(full):
+                                root_profiles.append(full)
+                                path_to_dir[path] = full
+                    elif section.startswith('Install') and install_default is None:
+                        install_default = cfg[section].get('Default')
+                if install_default and install_default in path_to_dir:
+                    preferred = path_to_dir[install_default]
+                    root_profiles = [preferred] + [p for p in root_profiles if p != preferred]
+                if debug is not None:
+                    debug.append(f'  profiles.ini -> {root_profiles} (install default: {install_default})')
+            except Exception as e:
+                if debug is not None:
+                    debug.append(f'  profiles.ini parse error: {e}')
+
+        # Fallback: glob for *.default* style folders directly
+        if not root_profiles:
+            globbed = glob.glob(os.path.join(root, '*.default*'))
+            if globbed:
+                root_profiles = globbed
+                if debug is not None:
+                    debug.append(f'  glob fallback -> {globbed}')
+
+        ordered.extend(root_profiles)
+
+    # De-duplicate while preserving order
+    seen = set()
+    unique = []
+    for f in ordered:
+        if f not in seen:
+            seen.add(f)
+            unique.append(f)
+    return unique
+
+
+def _lz4_block_decompress(raw):
+    """
+    Minimal pure-Python LZ4 block format decompressor (no dependencies).
+    This is the raw LZ4 "block" format used inside Firefox's mozlz4 container --
+    distinct from the LZ4 "frame" format, and simple enough to implement directly
+    so we don't depend on a pip package or system binary being present.
+    """
+    out = bytearray()
+    i = 0
+    n = len(raw)
+    while i < n:
+        token = raw[i]
+        i += 1
+        lit_len = token >> 4
+        if lit_len == 15:
+            while True:
+                b = raw[i]; i += 1
+                lit_len += b
+                if b != 255:
+                    break
+        out += raw[i:i + lit_len]
+        i += lit_len
+
+        if i >= n:
+            break  # last sequence has no match section
+
+        offset = raw[i] | (raw[i + 1] << 8)
+        i += 2
+
+        match_len = token & 0x0F
+        if match_len == 15:
+            while True:
+                b = raw[i]; i += 1
+                match_len += b
+                if b != 255:
+                    break
+        match_len += 4
+
+        start = len(out) - offset
+        # Byte-by-byte copy (required: offset can be smaller than match_len,
+        # meaning the match overlaps itself -- a bulk slice would be wrong here)
+        for j in range(match_len):
+            out.append(out[start + j])
+
+    return bytes(out)
+
+
+def _read_firefox_tabs(debug=None):
+    """Return [{title, url}] from Firefox's session-restore file (any install method)."""
+    def _mozlz4(path):
+        try:
+            with open(path, 'rb') as f:
+                magic = f.read(8)
+                if magic != b'mozLz40\0':
+                    if debug is not None:
+                        debug.append(f'bad magic in {path}: {magic!r}')
+                    return None
+                f.read(4)  # uncompressed size, little-endian (unused but part of format)
+                compressed = f.read()
+
+            # Primary path: our own pure-Python decompressor -- always available
+            try:
+                decompressed = _lz4_block_decompress(compressed)
+                return decompressed.decode('utf-8')
+            except Exception as e:
+                if debug is not None:
+                    debug.append(f'pure-python lz4 decompress failed on {path}: {e}')
+
+            # Fallback 1: python lz4 package, if installed
+            try:
+                import lz4.block
+                return lz4.block.decompress(compressed).decode('utf-8')
+            except ImportError:
+                pass
+            except Exception as e:
+                if debug is not None:
+                    debug.append(f'lz4.block failed on {path}: {e}')
+
+            # Fallback 2: system lz4 CLI, if installed
+            import tempfile
+            with tempfile.NamedTemporaryFile(delete=False, suffix='.bin') as tmp:
+                tmp.write(compressed)
+                tmp_path = tmp.name
+            try:
+                r = subprocess.run(['lz4', '-d', '-c', tmp_path],
+                                    capture_output=True, timeout=3)
+                if r.returncode == 0:
+                    return r.stdout.decode('utf-8')
+                elif debug is not None:
+                    debug.append(f'lz4 cmd failed for {path}: {r.stderr.decode()[:100]}')
+            finally:
+                try: os.unlink(tmp_path)
+                except Exception: pass
+        except Exception as e:
+            if debug is not None:
+                debug.append(f'mozlz4 error on {path}: {e}')
+        return None
+
+    if debug is not None:
+        debug.append(f'home={os.path.expanduser("~")}')
+        for root in _firefox_profile_roots():
+            debug.append(f'root exists={os.path.isdir(root)}: {root}')
+
+    profile_dirs = _firefox_profile_dirs(debug=debug)
+    if debug is not None:
+        debug.append(f'resolved profile dirs: {profile_dirs}')
+
+    session_filenames = [
+        os.path.join('sessionstore-backups', 'recovery.jsonlz4'),
+        'sessionstore.jsonlz4',
+        os.path.join('sessionstore-backups', 'previous.jsonlz4'),
+    ]
+
+    tabs = []
+    matched_file = None
+    matched_mtime = None
+    for prof_dir in profile_dirs:
+        for fname in session_filenames:
+            sf = os.path.join(prof_dir, fname)
+            if not os.path.isfile(sf):
+                continue
+            if debug is not None:
+                debug.append(f'trying session file: {sf}')
+            raw_json = _mozlz4(sf)
+            if not raw_json:
+                continue
+            try:
+                session = json.loads(raw_json)
+                for window in session.get('windows', []):
+                    for tab in window.get('tabs', []):
+                        entries = tab.get('entries', [])
+                        if not entries:
+                            continue
+                        idx = max(0, min(tab.get('index', len(entries)) - 1, len(entries) - 1))
+                        e = entries[idx]
+                        title = e.get('title', '') or e.get('url', 'Untitled')
+                        tabs.append({'title': title, 'url': e.get('url', '')})
+                if tabs:
+                    matched_file = sf
+                    matched_mtime = os.path.getmtime(sf)
+            except Exception as e:
+                if debug is not None:
+                    debug.append(f'json parse error on {sf}: {e}')
+        if tabs:
+            break
+    if debug is not None:
+        debug.append(f'final tab count: {len(tabs)} from {matched_file}')
+    # mtime of the session file this came from -- these are periodic
+    # autosaves, not live state, so callers can show how stale the list
+    # might be instead of us implying certainty about what's actually open.
+    return tabs, matched_mtime
+
+
+def _read_chrome_tabs():
+    """Best-effort tab list from Chrome/Chromium-family session binary."""
+    home = os.path.expanduser('~')
+    session_dirs = [
+        # Native packages
+        f'{home}/.config/google-chrome/Default/Sessions',
+        f'{home}/.config/google-chrome-beta/Default/Sessions',
+        f'{home}/.config/google-chrome-unstable/Default/Sessions',
+        f'{home}/.config/chromium/Default/Sessions',
+        f'{home}/.config/BraveSoftware/Brave-Browser/Default/Sessions',
+        f'{home}/.config/vivaldi/Default/Sessions',
+        f'{home}/.config/microsoft-edge/Default/Sessions',
+        # Flatpak
+        f'{home}/.var/app/com.google.Chrome/config/google-chrome/Default/Sessions',
+        f'{home}/.var/app/org.chromium.Chromium/config/chromium/Default/Sessions',
+        f'{home}/.var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser/Default/Sessions',
+        f'{home}/.var/app/com.vivaldi.Vivaldi/config/vivaldi/Default/Sessions',
+        # Snap
+        f'{home}/snap/chromium/common/chromium/Default/Sessions',
+    ]
+    tabs = []
+    seen = set()
+    matched_mtime = None
+    for d in session_dirs:
+        if not os.path.isdir(d):
+            continue
+        candidates = sorted(
+            glob.glob(os.path.join(d, 'Tabs*')) + glob.glob(os.path.join(d, 'Session*')),
+            key=os.path.getmtime, reverse=True
+        )
+        for path in candidates[:2]:
+            try:
+                mtime = os.path.getmtime(path)
+                with open(path, 'rb') as f:
+                    raw = f.read()
+                before = len(tabs)
+                i = 0
+                while i < len(raw) - 4:
+                    length = int.from_bytes(raw[i:i + 2], 'little')
+                    if 4 < length < 512 and i + 2 + length <= len(raw):
+                        candidate = raw[i + 2:i + 2 + length]
+                        try:
+                            text = candidate.decode('utf-8')
+                            if (all(31 < ord(c) < 127 or ord(c) > 159 for c in text)
+                                    and text not in seen
+                                    and not text.startswith('chrome://')
+                                    and len(text) > 3):
+                                seen.add(text)
+                                if '://' in text or text.startswith('www.'):
+                                    tabs.append({'title': text, 'url': text})
+                                elif any(c in text for c in ' -|:') or text[0].isupper():
+                                    tabs.append({'title': text, 'url': ''})
+                        except Exception:
+                            pass
+                    i += 1
+                if len(tabs) > before:
+                    matched_mtime = mtime if matched_mtime is None else max(matched_mtime, mtime)
+            except Exception:
+                pass
+        if tabs:
+            break
+    # mtime of the newest session file that actually contributed tabs --
+    # same "periodic autosave, not live state" caveat as Firefox's reader.
+    return tabs[:40], matched_mtime
+
+
+_FF_NAMES = {'firefox', 'firefox-bin', 'Firefox', 'firefox-esr'}
+_CHROME_NAMES = {'chrome', 'chromium', 'chromium-browser', 'chrome.exe',
+                  'google-chrome', 'google-chrome-stable', 'google-chrome-beta',
+                  'brave', 'brave-browser', 'vivaldi', 'vivaldi-bin',
+                  'msedge', 'microsoft-edge', 'microsoft-edge-stable'}
+_SYSTEM_PREFIXES = ('kworker', 'kthread', 'ksoftirq', 'migration', 'rcu',
+                     'watchdog', 'irq/', 'kswapd', 'kcompact', 'kblockd',
+                     'writeback', 'oom_reaper', 'khungtask', 'kauditd')
+
+
+def get_process_power():
+    """
+    Per-process power breakdown: watts = drain_w * (process_cpu_share / total_cpu_active).
+    Groups Firefox and Chrome/Chromium into their own families (walking the
+    process tree, since a browser spawns many child processes); everything
+    else groups by process name. Browser tab titles aren't wired in yet —
+    'tabs' is always [] for now.
+    """
+    drain_w = (get_battery_info() or {}).get('drain_w', 0.0)
+
+    cpu_pcts = _get_cpu_percents()
+    if not cpu_pcts:
+        return {'drain_w': drain_w, 'total_cpu': 0, 'groups': [], 'sampled_at': ''}
+
+    with _cpu_snap_lock:
+        tree = dict(_proc_tree)
+
+    procs = []
+    for pid, cpu in cpu_pcts.items():
+        if cpu < 0.05:
+            continue
+        info = tree.get(pid, {})
+        name = info.get('name') or _proc_name(pid)
+        if not name:
+            continue
+        procs.append({'pid': pid, 'name': name, 'cpu': cpu, 'ppid': info.get('ppid', 0)})
+    procs.sort(key=lambda p: p['cpu'], reverse=True)
+
+    total_cpu = sum(p['cpu'] for p in procs)
+
+    ff_roots  = {pid for pid, info in tree.items() if info['name'] in _FF_NAMES}
+    chr_roots = {pid for pid, info in tree.items() if info['name'] in _CHROME_NAMES}
+    ff_family  = _build_family(ff_roots, tree)
+    chr_family = _build_family(chr_roots, tree)
+
+    # Only pay for session-file reads when the browser is actually running.
+    ff_tabs,  ff_saved_at  = _read_firefox_tabs() if ff_family else ([], None)
+    chr_tabs, chr_saved_at = _read_chrome_tabs()  if chr_family else ([], None)
+
+    def _fmt_saved_at(mtime):
+        return datetime.datetime.fromtimestamp(mtime).strftime('%-I:%M %p') if mtime else None
+
+    groups = []
+
+    def _make_group(label, icon, family_pids, tabs, tabs_saved_at, color):
+        members = [p for p in procs if p['pid'] in family_pids]
+        if not members:
+            return None
+        grp_cpu = sum(p['cpu'] for p in members)
+        est_w = drain_w * (grp_cpu / total_cpu) if total_cpu > 0 else 0
+        return {
+            'label': label, 'icon': icon, 'color': color,
+            'cpu': round(grp_cpu, 1), 'est_w': round(est_w, 2),
+            'procs': [{'pid': p['pid'], 'name': p['name'], 'cpu': round(p['cpu'], 2)}
+                      for p in sorted(members, key=lambda x: -x['cpu'])[:8]],
+            'tabs': tabs, 'tab_count': len(tabs), 'tabs_saved_at': _fmt_saved_at(tabs_saved_at),
+        }
+
+    ff_group  = _make_group('Firefox', '🦊', ff_family, ff_tabs, ff_saved_at, '#FF6B35')
+    chr_group = _make_group('Chrome / Chromium', '🌐', chr_family, chr_tabs, chr_saved_at, '#4285F4')
+    if ff_group:  groups.append(ff_group)
+    if chr_group: groups.append(chr_group)
+
+    browser_pids = ff_family | chr_family
+    name_groups = {}
+    for p in procs:
+        if p['pid'] in browser_pids:
+            continue
+        ng = name_groups.setdefault(p['name'], {'cpu': 0, 'procs': []})
+        ng['cpu'] += p['cpu']
+        ng['procs'].append(p)
+
+    for name, ng in sorted(name_groups.items(), key=lambda x: -x[1]['cpu']):
+        if ng['cpu'] < 0.1:
+            continue
+        is_sys = name.startswith(_SYSTEM_PREFIXES)
+        color = '#8E8E93' if is_sys else '#30B0C7'
+        est_w = drain_w * (ng['cpu'] / total_cpu) if total_cpu > 0 else 0
+        groups.append({
+            'label': name, 'icon': '⚙️' if is_sys else '📦', 'color': color,
+            'cpu': round(ng['cpu'], 1), 'est_w': round(est_w, 2),
+            'procs': [{'pid': p['pid'], 'name': p['name'], 'cpu': round(p['cpu'], 2)}
+                      for p in sorted(ng['procs'], key=lambda x: -x['cpu'])[:4]],
+            'tabs': [], 'tab_count': 0, 'system': is_sys,
+        })
+
+    groups.sort(key=lambda g: -g['cpu'])
+
+    return {
+        'drain_w': round(drain_w, 2),
+        'total_cpu': round(total_cpu, 1),
+        'groups': groups[:20],
+        'sampled_at': datetime.datetime.now().strftime('%-I:%M:%S %p'),
     }
 
 

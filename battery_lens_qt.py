@@ -24,7 +24,7 @@ from PySide6.QtGui import QPainter, QPainterPath, QColor, QPixmap, QIcon, QImage
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QFrame, QPushButton,
     QVBoxLayout, QHBoxLayout, QScrollArea, QSizePolicy, QStackedWidget,
-    QCheckBox, QDialog, QDialogButtonBox,
+    QCheckBox, QDialog, QDialogButtonBox, QGraphicsOpacityEffect,
 )
 from PySide6.QtDBus import QDBusConnection, QDBusInterface, QDBusMessage
 
@@ -40,7 +40,7 @@ FULL_EQUIV_TOOLTIP = (
     "didn't run the full range."
 )
 
-VERSION = '0.1.0'
+VERSION = '0.1.1'
 # BatteryLens 2 doesn't have its own release/installer yet, so this checks
 # the same repo as the GTK app -- purely so the check-for-updates UI has a
 # real endpoint to hit. See _show_update_result: the "Update now" action is
@@ -97,6 +97,22 @@ class _UpdateCheckWorker(QObject):
             self.result.emit(None, None, None, str(e))
 
 
+class _ProcessSamplerWorker(QObject):
+    """Runs data.get_process_power() (which blocks for ~0.8s while it diffs
+    two CPU snapshots) on a background thread, same cross-thread pattern as
+    _UpdateCheckWorker."""
+
+    result = Signal(object)
+
+    def sample(self):
+        try:
+            data_dict = data.get_process_power()
+        except Exception as e:
+            data_dict = {'error': str(e), 'drain_w': 0, 'total_cpu': 0,
+                          'groups': [], 'sampled_at': ''}
+        self.result.emit(data_dict)
+
+
 QSS = """
 QMainWindow, MainPanel { background-color: #1C1C1E; color: #FFFFFF; }
 QLabel { color: #FFFFFF; background: transparent; }
@@ -139,6 +155,7 @@ TabBtn {
     padding: 12px 16px;
 }
 TabBtn:hover { color: #FFFFFF; }
+TabBtn[active="true"] { color: #FFFFFF; border-bottom: 2px solid #007AFF; }
 
 DetailTitle { font-size: 26px; font-weight: 800; }
 DetailSubtitle { font-size: 13px; color: #8E8E93; }
@@ -203,6 +220,40 @@ UpdateBtn {
 }
 UpdateBtn:hover { background-color: #2C2C2E; color: #FFFFFF; }
 
+/* ── Power Usage tab ── */
+ProcDrainBadge { font-size: 15px; font-weight: 700; }
+ProcNotice { font-size: 11px; color: #8E8E93; }
+ProcGroupCard { background-color: #2C2C2E; border-radius: 14px; }
+ProcGroupHeaderBtn {
+    background: none;
+    border: none;
+    border-radius: 14px;
+    text-align: left;
+    padding: 10px 14px;
+}
+ProcGroupHeaderBtn:hover { background-color: #3A3A3C; }
+ProcLabel { font-size: 13px; font-weight: 600; color: #FFFFFF; }
+ProcCpuPct { font-size: 12px; color: #8E8E93; }
+ProcWatts { font-size: 12px; font-weight: 700; }
+ProcDetail { background: none; }
+ProcPidRow { font-size: 11px; color: #8E8E93; }
+ProcTabsCaption { font-size: 10px; font-weight: 700; color: #8E8E93; }
+ProcTabChip {
+    background-color: #3A3A3C;
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-size: 11px;
+    color: #C7C7CC;
+}
+ProcRefreshBtn {
+    background: none;
+    border: none;
+    color: #8E8E93;
+    font-size: 13px;
+    padding: 2px 4px;
+}
+ProcRefreshBtn:hover { color: #FFFFFF; }
+
 QCheckBox { color: #8E8E93; font-size: 11px; }
 
 QScrollBar:vertical {
@@ -260,6 +311,18 @@ class HideBtn(QPushButton): pass
 class RestoreFooter(QWidget): pass
 class RestoreBtn(QPushButton): pass
 class UpdateBtn(QPushButton): pass
+class ProcDrainBadge(QLabel): pass
+class ProcNotice(QLabel): pass
+class ProcGroupCard(QFrame): pass
+class ProcGroupHeaderBtn(QPushButton): pass
+class ProcLabel(QLabel): pass
+class ProcCpuPct(QLabel): pass
+class ProcWatts(QLabel): pass
+class ProcDetail(QWidget): pass
+class ProcPidRow(QLabel): pass
+class ProcTabsCaption(QLabel): pass
+class ProcTabChip(QLabel): pass
+class ProcRefreshBtn(QPushButton): pass
 
 
 def _repolish(widget):
@@ -340,6 +403,38 @@ class BattBar(QWidget):
         painter.fillRect(0, 0, end_w, h, color)
 
 
+class ProcUsageBar(QWidget):
+    """Small pill-shaped bar for a single process group's CPU share, same
+    rounded-rect-clip technique as BattBar but a single fraction fill
+    instead of start/end levels."""
+
+    def __init__(self):
+        super().__init__()
+        self.setFixedSize(90, 6)
+        self._frac = 0.0
+        self._color = GOOD
+
+    def set_value(self, frac, color):
+        self._frac = max(0.0, min(1.0, frac))
+        self._color = color
+        self.update()
+
+    def paintEvent(self, event):
+        w, h = self.width(), self.height()
+        r = h / 2
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+
+        pill = QPainterPath()
+        pill.addRoundedRect(0, 0, w, h, r, r)
+        painter.setClipPath(pill)
+
+        painter.fillRect(0, 0, w, h, QColor(BG3))
+        fill_w = w * self._frac
+        if fill_w > 0:
+            painter.fillRect(0, 0, fill_w, h, QColor(self._color))
+
+
 def _rating_color(s):
     return RATING_COLORS.get('active' if s.get('active') else s['usage_rating'], GOOD)
 
@@ -377,6 +472,18 @@ class BatteryLensWindow(QMainWindow):
         self._detail_chart_meta = None
         self._dpi = 150
         self._power_signal_receiver = None
+
+        self._proc_expanded = set()
+        self._proc_sampling_inflight = False
+        self._proc_have_data = False
+        self._proc_worker = None
+        # label -> {'group': last-known group dict, 'misses': consecutive
+        # samples it's been absent}. Lets a group that drops out for one
+        # refresh stay on screen (dimmed) instead of vanishing outright --
+        # see _render_processes.
+        self._proc_stale = {}
+        self._proc_refresh_timer = QTimer(self)
+        self._proc_refresh_timer.timeout.connect(self._refresh_processes)
 
         central = QWidget()
         root = QHBoxLayout(central)
@@ -752,21 +859,28 @@ class BatteryLensWindow(QMainWindow):
         tlay = QHBoxLayout(tabbar)
         tlay.setContentsMargins(12, 0, 12, 0)
         tlay.setSpacing(4)
-        # GTK only has a single "Overview" tab, always styled active -- a
-        # session's detail view is reached by clicking it in the sidebar,
-        # not via a second tab button.
         self._tab_overview = TabBtn('Overview')
-        self._tab_overview.setStyleSheet('color: #FFFFFF; border-bottom: 2px solid #007AFF;')
+        self._tab_overview.setProperty('active', 'true')
         self._tab_overview.clicked.connect(lambda: self._switch_tab('overview'))
+        self._tab_processes = TabBtn('Power Usage')
+        self._tab_processes.clicked.connect(lambda: self._switch_tab('processes'))
         tlay.addWidget(self._tab_overview)
+        tlay.addWidget(self._tab_processes)
         tlay.addStretch()
         lay.addWidget(tabbar)
 
         self._stack = QStackedWidget()
         self._overview_page = self._build_overview_page()
         self._detail_page, self._detail_widgets = self._build_detail_page()
+        self._processes_page = self._build_processes_page()
         self._stack.addWidget(self._overview_page)
         self._stack.addWidget(self._detail_page)
+        self._stack.addWidget(self._processes_page)
+        # Central place to keep the tab bar's active state in sync and to
+        # start/stop the process sampler -- fires no matter which code path
+        # changed pages (tab click, session-row click, restore, etc.), so
+        # none of those call sites need to know about the sampler.
+        self._stack.currentChanged.connect(self._on_stack_page_changed)
         lay.addWidget(self._stack, stretch=1)
 
         return mp
@@ -1018,8 +1132,245 @@ class BatteryLensWindow(QMainWindow):
             self._selected_idx = None
             self._stack.setCurrentWidget(self._overview_page)
             self._refresh_overview_chart()
+        elif name == 'processes':
+            self._stack.setCurrentWidget(self._processes_page)
         else:
             self._stack.setCurrentWidget(self._detail_page)
+
+    def _on_stack_page_changed(self, index):
+        is_proc = self._stack.widget(index) is self._processes_page
+        self._tab_overview.setProperty('active', 'false' if is_proc else 'true')
+        self._tab_processes.setProperty('active', 'true' if is_proc else 'false')
+        _repolish(self._tab_overview)
+        _repolish(self._tab_processes)
+        if is_proc:
+            self._start_process_sampling()
+        else:
+            self._stop_process_sampling()
+
+    # ── Power Usage tab ─────────────────────────────────────────────────
+    def _build_processes_page(self):
+        content = ScrollContent()
+        lay = QVBoxLayout(content)
+        lay.setContentsMargins(28, 24, 28, 24)
+        lay.setSpacing(12)
+
+        hdr = QHBoxLayout()
+        title = DetailTitle('Power Usage')
+        hdr.addWidget(title)
+        hdr.addStretch()
+        self._proc_drain_badge = ProcDrainBadge('')
+        hdr.addWidget(self._proc_drain_badge)
+        lay.addLayout(hdr)
+
+        self._proc_subtitle_lbl = DetailSubtitle('—')
+        lay.addWidget(self._proc_subtitle_lbl)
+
+        notice = ProcNotice(
+            "Estimated from current battery draw × each process's share of "
+            "CPU time. Sampling only runs while this tab is open.")
+        notice.setWordWrap(True)
+        lay.addWidget(notice)
+
+        self._proc_list_layout = QVBoxLayout()
+        self._proc_list_layout.setSpacing(8)
+        lay.addLayout(self._proc_list_layout)
+        lay.addStretch()
+
+        # Same fix as _build_overview_page -- lets this scroll instead of
+        # silently clipping on a shorter (non-fullscreen) window.
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidget(content)
+        return scroll
+
+    def _build_proc_row(self, g, max_cpu, drain_w, stale=False):
+        card = ProcGroupCard()
+        if stale:
+            effect = QGraphicsOpacityEffect(card)
+            effect.setOpacity(0.4)
+            card.setGraphicsEffect(effect)
+        card_lay = QVBoxLayout(card)
+        card_lay.setContentsMargins(0, 0, 0, 0)
+        card_lay.setSpacing(0)
+
+        header_btn = ProcGroupHeaderBtn()
+        header_btn.setCheckable(True)
+        hlay = QHBoxLayout(header_btn)
+        hlay.setContentsMargins(14, 10, 14, 10)
+        hlay.setSpacing(8)
+
+        hlay.addWidget(QLabel(g['icon']))
+
+        label_lbl = ProcLabel(g['label'])
+        fm = QFontMetrics(label_lbl.font())
+        label_lbl.setText(fm.elidedText(g['label'], Qt.ElideRight, 220))
+        label_lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        hlay.addWidget(label_lbl, stretch=1)
+
+        bar = ProcUsageBar()
+        frac = (g['cpu'] / max_cpu) if max_cpu > 0 else 0
+        bar.set_value(frac, g['color'])
+        hlay.addWidget(bar)
+
+        hlay.addWidget(ProcCpuPct(f"{g['cpu']:.1f}%"))
+
+        watt_lbl = ProcWatts(f"{g['est_w']:.2f}W" if drain_w > 0 else '—')
+        watt_lbl.setStyleSheet(f"color: {g['color']};")
+        hlay.addWidget(watt_lbl)
+
+        # Browser groups' tab lists come from a periodic session-file
+        # autosave, not live state -- let the user force an early re-read
+        # instead of waiting out the full 20s sampling cadence.
+        if 'tabs_saved_at' in g:
+            refresh_btn = ProcRefreshBtn('⟳')
+            refresh_btn.setToolTip('Refresh now')
+            refresh_btn.setCursor(Qt.PointingHandCursor)
+            refresh_btn.clicked.connect(self._on_manual_proc_refresh)
+            hlay.addWidget(refresh_btn)
+
+        arrow_lbl = QLabel('▸')
+        hlay.addWidget(arrow_lbl)
+
+        card_lay.addWidget(header_btn)
+
+        detail = ProcDetail()
+        dlay = QVBoxLayout(detail)
+        dlay.setContentsMargins(40, 2, 14, 12)
+        dlay.setSpacing(2)
+        for p in g['procs']:
+            dlay.addWidget(ProcPidRow(f"{p['name']} · pid {p['pid']} · {p['cpu']:.1f}%"))
+
+        tabs = g.get('tabs', [])
+        if tabs:
+            if g['procs']:
+                dlay.addSpacing(6)
+            caption_text = f"TABS ({len(tabs)})"
+            saved_at = g.get('tabs_saved_at')
+            if saved_at:
+                caption_text += f" · as of {saved_at}"
+            dlay.addWidget(ProcTabsCaption(caption_text))
+            tabs_lay = QVBoxLayout()
+            tabs_lay.setContentsMargins(0, 4, 0, 0)
+            tabs_lay.setSpacing(4)
+            for t in tabs:
+                title = t['title'] if isinstance(t, dict) else str(t)
+                url = t.get('url', '') if isinstance(t, dict) else ''
+                chip = ProcTabChip()
+                fm = QFontMetrics(chip.font())
+                chip.setText(fm.elidedText(title, Qt.ElideRight, 460))
+                if url:
+                    chip.setToolTip(url)
+                tabs_lay.addWidget(chip)
+            dlay.addLayout(tabs_lay)
+        card_lay.addWidget(detail)
+
+        expanded = g['label'] in self._proc_expanded
+        detail.setVisible(expanded)
+        header_btn.setChecked(expanded)
+        arrow_lbl.setText('▾' if expanded else '▸')
+
+        def toggle(checked, label=g['label'], detail=detail, arrow=arrow_lbl):
+            detail.setVisible(checked)
+            arrow.setText('▾' if checked else '▸')
+            if checked:
+                self._proc_expanded.add(label)
+            else:
+                self._proc_expanded.discard(label)
+        header_btn.toggled.connect(toggle)
+
+        return card
+
+    def _render_processes(self, data_dict):
+        drain_w = data_dict.get('drain_w') or 0
+        total_cpu = data_dict.get('total_cpu') or 0
+        groups = data_dict.get('groups', [])
+
+        if drain_w > 0:
+            self._proc_drain_badge.setText(f'{drain_w:.1f} W')
+            color = POOR if drain_w > 20 else FAIR if drain_w > 10 else GREAT
+            self._proc_drain_badge.setStyleSheet(f'color: {color};')
+        else:
+            self._proc_drain_badge.setText('')
+
+        sampled_at = data_dict.get('sampled_at', '')
+        if sampled_at:
+            self._proc_subtitle_lbl.setText(f'{total_cpu:.1f}% total CPU · updated {sampled_at}')
+        else:
+            self._proc_subtitle_lbl.setText('—')
+
+        while self._proc_list_layout.count():
+            item = self._proc_list_layout.takeAt(0)
+            w = item.widget()
+            if w:
+                w.deleteLater()
+
+        if data_dict.get('error') and not groups:
+            self._proc_list_layout.addWidget(ProcNotice(f"⚠ {data_dict['error']}"))
+            return
+
+        if not groups and not self._proc_stale:
+            empty_lbl = QLabel('No significant CPU usage detected.')
+            empty_lbl.setStyleSheet(f'color: {SUBTEXT};')
+            empty_lbl.setAlignment(Qt.AlignCenter)
+            self._proc_list_layout.addWidget(empty_lbl)
+            return
+
+        # A group missing from this sample gets one grace refresh (shown
+        # dimmed) instead of vanishing outright -- CPU sampling is a noisy
+        # 0.8s snapshot, so a bursty process (e.g. an agent idling between
+        # tool calls) can easily read as ~0% CPU for a single round even
+        # though it's still open.
+        current_labels = {g['label'] for g in groups}
+        display = list(groups)
+        new_stale = {g['label']: {'group': g, 'misses': 0} for g in groups}
+        for label, info in self._proc_stale.items():
+            if label in current_labels:
+                continue
+            if info['misses'] < 1:
+                display.append(info['group'])
+                new_stale[label] = {'group': info['group'], 'misses': info['misses'] + 1}
+        self._proc_stale = new_stale
+
+        display.sort(key=lambda g: -g['cpu'])
+
+        max_cpu = max(1.0, min(100.0, total_cpu))
+        for g in display:
+            is_stale = g['label'] not in current_labels
+            self._proc_list_layout.addWidget(
+                self._build_proc_row(g, max_cpu, drain_w, stale=is_stale))
+
+    def _refresh_processes(self):
+        if self._proc_sampling_inflight:
+            return
+        self._proc_sampling_inflight = True
+        if not self._proc_have_data:
+            self._proc_subtitle_lbl.setText('Sampling… (takes ~1s)')
+        worker = _ProcessSamplerWorker()
+        worker.result.connect(self._on_process_sample)
+        self._proc_worker = worker  # keep a reference so it isn't GC'd mid-sample
+        threading.Thread(target=worker.sample, daemon=True).start()
+
+    def _on_process_sample(self, data_dict):
+        self._proc_sampling_inflight = False
+        self._proc_have_data = True
+        self._render_processes(data_dict)
+
+    def _start_process_sampling(self):
+        if self._proc_refresh_timer.isActive():
+            return
+        self._refresh_processes()
+        self._proc_refresh_timer.start(20_000)
+
+    def _stop_process_sampling(self):
+        self._proc_refresh_timer.stop()
+        data._sampler_active.clear()
+        self._proc_stale = {}
+
+    def _on_manual_proc_refresh(self):
+        self._refresh_processes()
+        self._proc_refresh_timer.start(20_000)  # restart the 20s cadence from now
 
     def _on_session_activated(self, idx):
         if idx == self._selected_idx:
@@ -1155,6 +1506,14 @@ class BatteryLensWindow(QMainWindow):
         active_idx = next((i for i, s in enumerate(self._sessions) if s.get('active')), None)
         had_active_before = self._had_active
         self._had_active = active_idx is not None
+
+        if self._stack.currentWidget() is self._processes_page:
+            # A background reload (D-Bus power signal, 5-min fallback poll)
+            # shouldn't yank the user off the Power Usage tab to a session
+            # detail view they didn't ask for -- if they leave it on this
+            # tab, that's their call. Sidebar/session data above is still
+            # kept current; only navigation is skipped.
+            return
 
         if self._selected_idx is not None and self._selected_idx < len(self._sessions):
             # Keep showing whatever was selected -- if it's the active
