@@ -40,13 +40,8 @@ FULL_EQUIV_TOOLTIP = (
     "didn't run the full range."
 )
 
-VERSION = '0.1.1'
-# BatteryLens 2 doesn't have its own release/installer yet, so this checks
-# the same repo as the GTK app -- purely so the check-for-updates UI has a
-# real endpoint to hit. See _show_update_result: the "Update now" action is
-# deliberately a stub rather than running the GTK app's installer script,
-# since that would silently do the wrong thing under a BatteryLens-2 button.
-REPO = 'Filoviridae/batterylens'
+VERSION = '0.1.2'
+REPO = 'Filoviridae/batterylens2'
 
 ICON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'batterylens2-icon.png')
 # BatteryLens 2's own app id -- distinct from the GTK app's
@@ -241,18 +236,27 @@ ProcTabsCaption { font-size: 10px; font-weight: 700; color: #8E8E93; }
 ProcTabChip {
     background-color: #3A3A3C;
     border-radius: 6px;
-    padding: 4px 8px;
-    font-size: 11px;
-    color: #C7C7CC;
 }
+ProcTabChipLabel { font-size: 11px; color: #C7C7CC; background: none; }
+ProcTabChipClose {
+    background: none;
+    border: none;
+    color: #8E8E93;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 0px 4px;
+}
+ProcTabChipClose:hover { color: #FF3B30; }
 ProcRefreshBtn {
     background: none;
     border: none;
     color: #8E8E93;
-    font-size: 13px;
-    padding: 2px 4px;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 4px 10px;
+    border-radius: 8px;
 }
-ProcRefreshBtn:hover { color: #FFFFFF; }
+ProcRefreshBtn:hover { background-color: #2C2C2E; color: #FFFFFF; }
 
 QCheckBox { color: #8E8E93; font-size: 11px; }
 
@@ -321,7 +325,9 @@ class ProcWatts(QLabel): pass
 class ProcDetail(QWidget): pass
 class ProcPidRow(QLabel): pass
 class ProcTabsCaption(QLabel): pass
-class ProcTabChip(QLabel): pass
+class ProcTabChip(QFrame): pass
+class ProcTabChipLabel(QLabel): pass
+class ProcTabChipClose(QPushButton): pass
 class ProcRefreshBtn(QPushButton): pass
 
 
@@ -482,6 +488,11 @@ class BatteryLensWindow(QMainWindow):
         # refresh stay on screen (dimmed) instead of vanishing outright --
         # see _render_processes.
         self._proc_stale = {}
+        # (browser_label, title, url) keys the user has dismissed from a
+        # browser's tab list in the UI -- doesn't close the real tab, just
+        # stops us from re-showing that entry (see _tab_key / _build_proc_row).
+        # Persisted to disk so a dismissal survives an app restart.
+        self._proc_dismissed_tabs = data.load_dismissed_proc_tabs()
         self._proc_refresh_timer = QTimer(self)
         self._proc_refresh_timer.timeout.connect(self._refresh_processes)
 
@@ -824,8 +835,8 @@ class BatteryLensWindow(QMainWindow):
             vlay.addWidget(notes_lbl)
 
         stub_lbl = QLabel(
-            "BatteryLens 2 doesn't have its own release/installer yet, so "
-            "automatic updating isn't wired up in this build.")
+            "BatteryLens 2 doesn't have an automatic installer yet -- pull "
+            "the latest source or grab the release from GitHub manually.")
         stub_lbl.setWordWrap(True)
         stub_lbl.setStyleSheet(f'color: {SUBTEXT}; font-style: italic;')
         vlay.addWidget(stub_lbl)
@@ -838,6 +849,12 @@ class BatteryLensWindow(QMainWindow):
     def _show_message_dialog(self, title, message):
         dialog = QDialog(self)
         dialog.setWindowTitle(title)
+        # A word-wrapped QLabel has no width to wrap against until the
+        # dialog itself has one, so without this the sizeHint collapses to
+        # a near-zero-width dialog -- same fix as the Update Available
+        # dialog's explicit resize(), just narrower since this one's
+        # message is always short.
+        dialog.setMinimumWidth(360)
         dialog.setStyleSheet(f'background-color: {BG2}; color: {TEXT};')
         vlay = QVBoxLayout(dialog)
         lbl = QLabel(message)
@@ -1159,6 +1176,11 @@ class BatteryLensWindow(QMainWindow):
         title = DetailTitle('Power Usage')
         hdr.addWidget(title)
         hdr.addStretch()
+        refresh_btn = ProcRefreshBtn('⟳ Refresh')
+        refresh_btn.setToolTip('Resample now instead of waiting for the next tick')
+        refresh_btn.setCursor(Qt.PointingHandCursor)
+        refresh_btn.clicked.connect(self._on_manual_proc_refresh)
+        hdr.addWidget(refresh_btn)
         self._proc_drain_badge = ProcDrainBadge('')
         hdr.addWidget(self._proc_drain_badge)
         lay.addLayout(hdr)
@@ -1220,16 +1242,6 @@ class BatteryLensWindow(QMainWindow):
         watt_lbl.setStyleSheet(f"color: {g['color']};")
         hlay.addWidget(watt_lbl)
 
-        # Browser groups' tab lists come from a periodic session-file
-        # autosave, not live state -- let the user force an early re-read
-        # instead of waiting out the full 20s sampling cadence.
-        if 'tabs_saved_at' in g:
-            refresh_btn = ProcRefreshBtn('⟳')
-            refresh_btn.setToolTip('Refresh now')
-            refresh_btn.setCursor(Qt.PointingHandCursor)
-            refresh_btn.clicked.connect(self._on_manual_proc_refresh)
-            hlay.addWidget(refresh_btn)
-
         arrow_lbl = QLabel('▸')
         hlay.addWidget(arrow_lbl)
 
@@ -1243,25 +1255,43 @@ class BatteryLensWindow(QMainWindow):
             dlay.addWidget(ProcPidRow(f"{p['name']} · pid {p['pid']} · {p['cpu']:.1f}%"))
 
         tabs = g.get('tabs', [])
-        if tabs:
+        visible_tabs = [t for t in tabs if self._tab_key(g['label'], t) not in self._proc_dismissed_tabs]
+        if visible_tabs:
             if g['procs']:
                 dlay.addSpacing(6)
-            caption_text = f"TABS ({len(tabs)})"
             saved_at = g.get('tabs_saved_at')
-            if saved_at:
-                caption_text += f" · as of {saved_at}"
-            dlay.addWidget(ProcTabsCaption(caption_text))
+            suffix = f" · as of {saved_at}" if saved_at else ''
+            caption_lbl = ProcTabsCaption(f"TABS ({len(visible_tabs)}){suffix}")
+            dlay.addWidget(caption_lbl)
             tabs_lay = QVBoxLayout()
             tabs_lay.setContentsMargins(0, 4, 0, 0)
             tabs_lay.setSpacing(4)
-            for t in tabs:
+            remaining = [len(visible_tabs)]
+            for t in visible_tabs:
                 title = t['title'] if isinstance(t, dict) else str(t)
                 url = t.get('url', '') if isinstance(t, dict) else ''
+                key = self._tab_key(g['label'], t)
+
                 chip = ProcTabChip()
-                fm = QFontMetrics(chip.font())
-                chip.setText(fm.elidedText(title, Qt.ElideRight, 460))
+                chip_lay = QHBoxLayout(chip)
+                chip_lay.setContentsMargins(8, 4, 4, 4)
+                chip_lay.setSpacing(6)
+
+                chip_lbl = ProcTabChipLabel()
+                fm = QFontMetrics(chip_lbl.font())
+                chip_lbl.setText(fm.elidedText(title, Qt.ElideRight, 400))
                 if url:
-                    chip.setToolTip(url)
+                    chip_lbl.setToolTip(url)
+                chip_lay.addWidget(chip_lbl, stretch=1)
+
+                close_btn = ProcTabChipClose('✕')
+                close_btn.setToolTip("Hide from this list -- doesn't close the real tab")
+                close_btn.setCursor(Qt.PointingHandCursor)
+                close_btn.clicked.connect(
+                    lambda _checked=False, k=key, chip=chip, cap=caption_lbl, suf=suffix, rem=remaining:
+                        self._on_dismiss_tab(k, chip, cap, suf, rem))
+                chip_lay.addWidget(close_btn)
+
                 tabs_lay.addWidget(chip)
             dlay.addLayout(tabs_lay)
         card_lay.addWidget(detail)
@@ -1281,6 +1311,32 @@ class BatteryLensWindow(QMainWindow):
         header_btn.toggled.connect(toggle)
 
         return card
+
+    def _tab_key(self, label, t):
+        """Stable-ish key for a browser tab entry, used to remember which
+        ones the user has dismissed from this list. There's no persistent
+        tab ID available from the session-file reader, so (browser, title,
+        url) is the best we've got -- good enough for a "stop showing me
+        this stale one" dismiss, not meant to survive the tab's title/URL
+        changing."""
+        if isinstance(t, dict):
+            return (label, t.get('title', ''), t.get('url', ''))
+        return (label, str(t), '')
+
+    def _on_dismiss_tab(self, key, chip, caption_lbl, suffix, remaining):
+        """Hides one tab entry from our UI only -- doesn't touch the real
+        browser tab. Purely a client-side declutter for entries that are
+        likely stale (closed tabs can linger until the browser's next
+        session-file autosave)."""
+        self._proc_dismissed_tabs.add(key)
+        data.save_dismissed_proc_tabs(self._proc_dismissed_tabs)
+        chip.setParent(None)
+        chip.deleteLater()
+        remaining[0] -= 1
+        if remaining[0] <= 0:
+            caption_lbl.hide()
+        else:
+            caption_lbl.setText(f"TABS ({remaining[0]}){suffix}")
 
     def _render_processes(self, data_dict):
         drain_w = data_dict.get('drain_w') or 0

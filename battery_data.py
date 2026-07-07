@@ -16,10 +16,11 @@ from collections import Counter
 SLEEP_GAP_THRESHOLD_S = 900  # 15 min
 LONG_GAP_THRESHOLD_S = 86400  # 24h -- beyond this, condense the gap on charts
 
-APP_DIR   = os.path.expanduser('~/.local/share/batterylens')
+APP_DIR   = os.path.expanduser('~/.local/share/batterylens2')
 HIDDEN_FILE = os.path.join(APP_DIR, 'hidden_sessions.json')
 UNKNOWN_STATES_FILE = os.path.join(APP_DIR, 'unknown_states.json')
 CHART_PREFS_FILE = os.path.join(APP_DIR, 'chart_prefs.json')
+DISMISSED_PROC_TABS_FILE = os.path.join(APP_DIR, 'dismissed_proc_tabs.json')
 
 DEFAULT_CHART_PREF = {'style': 'line', 'granularity_h': 1}
 
@@ -870,16 +871,24 @@ def get_process_power():
     groups = []
 
     def _make_group(label, icon, family_pids, tabs, tabs_saved_at, color):
-        members = [p for p in procs if p['pid'] in family_pids]
-        if not members:
+        # Built straight from family_pids (a process-tree scan, independent
+        # of CPU usage) rather than intersecting with the CPU-filtered
+        # `procs` list -- a browser sitting idle in the background can
+        # legitimately read 0% CPU across every one of its processes for a
+        # whole sample, and it should show up as "still open, 0% / 0W"
+        # rather than disappear as if it had quit.
+        if not family_pids:
             return None
-        grp_cpu = sum(p['cpu'] for p in members)
+        grp_cpu = sum(cpu_pcts.get(pid, 0) for pid in family_pids)
         est_w = drain_w * (grp_cpu / total_cpu) if total_cpu > 0 else 0
+        members = sorted(
+            ({'pid': pid, 'name': tree[pid]['name'], 'cpu': round(cpu_pcts.get(pid, 0), 2)}
+             for pid in family_pids if pid in tree),
+            key=lambda x: -x['cpu'])[:8]
         return {
             'label': label, 'icon': icon, 'color': color,
             'cpu': round(grp_cpu, 1), 'est_w': round(est_w, 2),
-            'procs': [{'pid': p['pid'], 'name': p['name'], 'cpu': round(p['cpu'], 2)}
-                      for p in sorted(members, key=lambda x: -x['cpu'])[:8]],
+            'procs': members,
             'tabs': tabs, 'tab_count': len(tabs), 'tabs_saved_at': _fmt_saved_at(tabs_saved_at),
         }
 
@@ -985,3 +994,25 @@ def save_chart_prefs(prefs):
 
 def get_chart_pref(prefs, session):
     return prefs.get(str(int(session['start_ts'])), DEFAULT_CHART_PREF)
+
+# ── Dismissed browser-tab entries (Power Usage tab) ───────────────────────────
+# The UI lets the user hide a stale-looking Firefox/Chrome tab entry from the
+# list without actually closing the real tab (see _tab_key in
+# battery_lens_qt.py). Persisted so a dismissed entry doesn't pop back up the
+# next time the app starts, since there's no live "this tab really closed"
+# signal to key off of -- just the user's own judgment call.
+
+def load_dismissed_proc_tabs():
+    try:
+        with open(DISMISSED_PROC_TABS_FILE) as f:
+            return {tuple(entry) for entry in json.load(f)}
+    except (FileNotFoundError, json.JSONDecodeError):
+        return set()
+
+def save_dismissed_proc_tabs(keys):
+    try:
+        os.makedirs(APP_DIR, exist_ok=True)
+        with open(DISMISSED_PROC_TABS_FILE, 'w') as f:
+            json.dump([list(k) for k in keys], f, indent=2)
+    except Exception:
+        pass
